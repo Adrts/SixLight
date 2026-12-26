@@ -1,6 +1,6 @@
 # SixLight（六灯）· IPv6 连通指示器
 
-**实现级设计规格 v1.0** ｜ 2026-12-24 ｜ 目标平台：Windows 10/11
+**设计规格 v1.1** ｜ 2026-12-26 ｜ 目标平台：Windows 10/11
 
 > 一句话：双击运行，托盘上的一个灯告诉你现在 IPv6 能不能上外网；右键退出。
 
@@ -211,16 +211,16 @@
 
 ### 3.3 每轮检测的步骤
 
-1. 把每个目标解析为 `SocketAddr::V6`（字面地址，不触发 DNS）。
-2. 去重；最多保留 4 个地址（`MAX_ADDRS`）。
-3. 如果没有任何 IPv6 地址 → 本轮失败。
-4. 每个地址启动一次 `TcpStream::connect_timeout`，超时 2 秒。
-5. 最多等待 3 秒：
-   - 任一返回成功 → 本轮成功，立即返回；
-   - 全部失败或预算耗尽 → 本轮失败。
-6. 成功或超时的连接随线程结束而关闭，不发送任何数据。
+1. 把每个目标解析为 `SocketAddr::V6`（只接受 `SocketAddr` 字面量，不触发 DNS）。
+2. 去重；最多保留 4 个地址（`MAX_ADDRS`，同时不超过系统 `FD_SET` 容量上限）。
+3. 如果没有任何 IPv6 地址或单目标/整轮超时参数为 0 → 本轮失败。
+4. 对所有地址并发发起非阻塞 TCP 连接（Winsock 套接字 + `select`），单目标超时 2 秒。
+5. 在整轮预算（最多 3 秒）内等待：
+   - 任一连接可写或异常就绪且 `SO_ERROR == 0` → 本轮成功，立即返回；
+   - 全部失败、全部单目标超时或整轮预算耗尽 → 本轮失败。
+6. 本轮结束（成功、全部失败或预算耗尽）时立即关闭全部套接字，不发送任何数据，也不遗留后台连接线程。
 
-目标都是字面地址，不经过 `getaddrinfo`，因此不存在解析器卡住的问题。
+目标都是字面地址，通过 `str::parse::<SocketAddr>()` 解析，不经过 `ToSocketAddrs` / `getaddrinfo`，因此不存在解析器卡住或 DNS 故障干扰的问题。
 
 ### 3.4 状态机与防抖
 
@@ -283,7 +283,8 @@
 | 产物 | 单个 `sixlight.exe`，无运行时依赖 |
 | 托盘 / 菜单 | `tray-icon` + `muda` |
 | 图标解码 | `png` |
-| 线程间通信 | `crossbeam-channel`（与 tray-icon 的事件通道一致） |
+| 并发与消息唤醒 | `crossbeam-channel`（事件/命令队列）+ Win32 自动复位事件 + `MsgWaitForMultipleObjectsEx` |
+| 探测与句柄管理 | Winsock 非阻塞套接字 + `select`；标准库 `OwnedSocket` / `OwnedHandle` 负责 RAII |
 | 权限 | 普通用户；无管理员、无服务、无驱动、不监听端口 |
 
 ### 4.2 依赖清单
@@ -294,10 +295,11 @@
 - `muda`
 - `png`
 - `crossbeam-channel`
+- `windows-sys`（仅开启用到的最小 Win32 / WinSock feature，用于调用系统接口）
 
-全部用标准库完成其余逻辑。**不要**引入 tokio、reqwest、serde、日志框架、UI 框架。
+优先使用标准库和 Win32 / Winsock 系统接口完成其余逻辑；句柄与套接字生命周期、队列等成熟原语不自行重复实现。**不要**引入 tokio、reqwest、serde、日志框架、UI 框架。
 
-### 4.3 模块划分
+### 4.3 模块划分与职责
 
 ```
 sixlight/
@@ -308,36 +310,45 @@ sixlight/
 │   ├── icon-fail-32.png
 │   └── icon-unknown-32.png
 └── src/
-    ├── main.rs      // 常量、托盘、菜单、事件循环
-    ├── icons.rs     // 嵌入并解码 PNG
-    ├── probe.rs     // 字面地址解析 + TCP 竞速
+    ├── main.rs      // 常量、托盘/菜单、主线程状态与消息循环
+    ├── icons.rs     // 嵌入 PNG 并在启动时一次解码缓存
+    ├── probe.rs     // IPv6 字面地址解析 + 非阻塞并发 TCP 探测
+    ├── pump.rs      // Windows 消息泵、唤醒事件与超时等待
     └── state.rs     // 防抖状态机
 ```
 
-- `main.rs`：约 150 行。
-- `probe.rs`：约 70 行。
-- `state.rs`：约 40 行。
-- `icons.rs`：约 30 行。
+| 模块 | 核心职责 | 关键约束 |
+| --- | --- | --- |
+| `main.rs` | 组装菜单与托盘、持有 `checking` / 状态机 / 下次自动时间、调度检测轮次 | 永不执行网络操作；手动/自动互斥规则集中在这里 |
+| `icons.rs` | 启动时一次解码三张嵌入 PNG 并复用 | 校验 RGBA8、32×32、像素长度；返回 `Result` 而非 panic |
+| `probe.rs` | 字面 IPv6 解析、并发非阻塞连接与超时判定 | 不触发 DNS；无临时连接线程；严格不超整轮预算 |
+| `pump.rs` | 消息分发与限流、退出消息识别、`OwnedHandle` 事件、超时等待 | 防止 `WM_QUIT` 被吞导致死循环；超时字段不溢出 |
+| `state.rs` | 三态防抖状态机 | 纯逻辑，不感知 UI、线程或时间 |
 
 ### 4.4 线程与消息
 
+稳态只有两个业务线程：**主线程（UI 与消息泵）**和**唯一的检测工作线程**，探测期间不创建临时连接线程。
+
 ```
-主线程                         工作线程                 短命连接线程
-  │                               │                          │
-  │ 托盘/菜单事件                  │                          │
-  ├──────────────────────────────►│ 收到手动检测请求          │
-  │                               ├── 解析字面地址 ──────────►│
-  │                               ├── 每个地址一个 connect ──►│
-  │                               │◄── 成功/失败/超时 ────────┤
-  │◄── 状态结果 (channel) ─────────┤                          │
-  │ 更新图标 + tooltip             │                          │
-  │                               ├── 等待 30s 或手动请求     │
+主线程（UI / 消息泵）                                  检测工作线程（常驻）
+  │                                                      │
+  │ 菜单/左键库回调：投递 UiEvent + SetEvent（主线程内）   │
+  │ 收到 ManualCheck 且 checking == false：               │
+  │   置 checking=true，手动时立即变灰                     │
+  │   ── try_send(())（bounded(1) 命令通道）─────────────►│ 收到一个检查命令
+  │                                                      │ 非阻塞 socket + select
+  │   阻塞于 MsgWaitForMultipleObjectsEx                  │ 并发 TCP 握手，受超时与预算约束
+  │   （等待 Win32 事件、窗口消息或超时）                   │
+  │◄── probe_tx 发送 bool 结果 + SetEvent 唤醒 ───────────┤
+  │  checking=false，machine.on_result，更新图标/文案      │
+  │  next_auto_at = now + 30s                             │
 ```
 
-- 主线程：`crossbeam_channel::select!` 同时等待菜单事件、托盘事件、探测结果，以及可选的定时逻辑；**永远不做网络操作**。
-- 工作线程：串行执行检测轮次；两轮之间用 `recv_timeout(30s)` 等待，可被手动检测立即唤醒。
-- 连接线程：每轮最多 4 个，2 秒内必然结束。
-- 一个 `AtomicBool BUSY` 标记是否正在检测，用于忽略检测期间的手动请求。
+- **状态所有权**：`checking`、防抖状态机和下次自动检测时间只由主线程读写，不使用跨线程 `AtomicBool BUSY`。`checking == false` 时命令队列必为空，任何时刻至多一个请求在队列中或执行中。
+- **事件回调**：通过 `TrayIconEvent::set_event_handler` 和 `MenuEvent::set_event_handler` 接收事件。回调在主线程执行，只把识别后的 `UiEvent` 放入 crossbeam 队列并 `SetEvent`；不在窗口过程内直接调用 `set_icon` / `set_tooltip`，避免重入。不依赖 `PostThreadMessageW` 携带业务数据，避免消息在菜单模态循环中被取走丢弃。
+- **唤醒与定时**：主线程用 `MsgWaitForMultipleObjectsEx` 同时等待自动复位 Win32 事件、窗口输入与超时。空闲超时取距 `next_auto_at` 的剩余时间；检测期间使用 5 秒有限看门狗超时，确保工作线程异常终止（未触发唤醒信号）时主线程也能在有限时间内发现结果通道断开。超时毫秒数向上取整并夹在 `0x7fff_ffff` 以内，避免与 `INFINITE`（`0xFFFFFFFF`）混淆或按有符号整数解释。
+- **异常退出**：结果通道 `probe_tx` 的发送端只由工作线程持有。主线程收到 `TryRecvError::Disconnected` 或命令发送失败时返回 `Err`，由 `main` 弹出原生错误对话框并退出进程，不留下无法操作的托盘图标。窗口句柄 `waker` 通过 `Arc<OwnedHandle>` 共享，保证后台持有期间句柄不会提前关闭。
+- **消息泵边界**：单批最多分发 64 条窗口消息，避免输入洪峰让内层排空循环无限执行；剩余消息由 `MWMO_INPUTAVAILABLE` 立即唤醒处理。显式把 `WM_QUIT`、`WM_CLOSE`（针对隐藏窗口）和 `wParam != 0` 的 `WM_ENDSESSION` 识别为退出请求，因为第三方隐藏托盘窗口在默认销毁流程中不会调用 `PostQuitMessage`。
 
 ### 4.5 常量（全部集中在一处，方便修改）
 
@@ -384,7 +395,9 @@ strip = true
 #![windows_subsystem = "windows"]
 ```
 
-- 使用 `asInvoker` 清单（不请求管理员权限）。
+- 不请求管理员权限（x64 普通可执行文件默认 `asInvoker` 执行级别，无 UAC 提升请求）。
+- `windows-sys` 启用 `Win32_Networking_WinSock` 等最小系统接口 feature；不新增网络或异步运行时依赖。
+- release 配置为 `panic = "abort"`：因此图标解码、工作线程创建、通道发送和消息泵系统调用等可预见错误**必须返回 `Result`**，不得依赖 `expect` / `unwrap` / `assert!` 处理外部或系统失败。
 - 不注册开机自启；需要的用户在 `shell:startup` 里自行放快捷方式（仅在 README 说明）。
 - 无安装程序：复制 exe 即用，删除即卸载。
 
@@ -397,198 +410,103 @@ strip = true
 - 不创建目录、不读写 `%APPDATA%` / `%LOCALAPPDATA%`。
 - 只读取自身 exe 与系统 DLL。
 
-### 4.8 参考实现
+### 4.8 核心接口契约与算法流程
 
-**状态机 `state.rs`：**
+本节只锁定模块间接口、资源所有权和边界行为，不限定具体代码写法；实现时可调整内部结构，但必须保持第 2–3 节的行为与下列不变量。
 
-```rust
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Status { Unknown, Ok, Fail }
+#### 4.8.1 状态机 `state::Machine`
 
-pub struct Machine {
-    logical: Status,
-    failures: u8,
-}
+- 接口：`Machine::new(failures_to_red: u8)`、`on_result(&mut self, ok: bool) -> Status`。
+- `Status` 取值：`Unknown`（灰）、`Ok`（绿）、`Fail`（红）。初始为 `Unknown`、失败计数为 0。
+- 迁移规则严格按 3.4 表执行；失败计数使用饱和加法（不因长时间连续失败溢出回绕），成功立即清零。`failures_to_red` 传入 0 时按 1 处理，避免出现“0 次失败也变红”的歧义。
+- `main` 构造时传入 `FAILURES_TO_RED = 2`；手动变灰只是主线程的显示覆盖，不调用 `on_result`。
 
-impl Machine {
-    pub fn new() -> Self {
-        Self { logical: Status::Unknown, failures: 0 }
-    }
+#### 4.8.2 图标 `icons`
 
-    pub fn on_result(&mut self, ok: bool) -> Status {
-        if ok {
-            self.failures = 0;
-            self.logical = Status::Ok;
-        } else {
-            self.failures = self.failures.saturating_add(1);
-            if self.logical == Status::Unknown || self.failures >= 2 {
-                self.logical = Status::Fail;
-            }
-        }
-        self.logical
-    }
-}
+- 接口：`icons::load() -> Result<Icons, Box<dyn Error>>`，返回含 `ok` / `fail` / `unknown` 三个 `tray_icon::Icon` 的集合。
+- 在创建托盘前一次性解码三张 `include_bytes!` 嵌入 PNG；校验颜色类型为 RGBA8、位深 8、尺寸 32×32、像素字节数为 `32 × 32 × 4`。
+- 任一步失败返回 `Err`（由 `main` 走 `show_fatal_error` 原生对话框后退出），不 panic；运行期通过克隆 `Icon`（内部引用计数持有 HICON）切换图标，不重复解码 PNG。
+- `tray.set_icon` / `set_tooltip` 的瞬时失败（例如 Shell 重启期间）可忽略并等待下次状态更新，不因此终止进程；`tray-icon` 内部负责在 `TaskbarCreated` 后用当前保存的图标与 tooltip 重新注册。
+
+#### 4.8.3 探测 `probe::probe_round`
+
+接口：
+
+```text
+probe_round(targets: &[&str], per_target_timeout: Duration,
+            round_budget: Duration, max_addrs: usize) -> bool
 ```
 
-**探测 `probe.rs`：**
+流程与不变量：
 
-```rust
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+```text
+记录 round_started = Instant::now()
+若 per_target_timeout == 0 或 round_budget == 0 或 Winsock 初始化失败 -> false
+用 str::parse::<SocketAddr>() 解析字面量，仅保留 V6；去重
+地址上限 = min(max_addrs, FD_SETSIZE)；若地址列表为空 -> false
 
-const PER_TARGET_TIMEOUT: Duration = Duration::from_secs(2);
-const ROUND_BUDGET: Duration = Duration::from_secs(3);
-const MAX_ADDRS: usize = 4;
+对每个地址（严格检查整轮剩余预算，不做裸 Instant + Duration 加法）：
+    创建非阻塞 IPv6 TCP 套接字并交给 OwnedSocket 持有，立即 connect：
+      - 立即成功 -> return true
+      - 返回 WouldBlock / InProgress -> 加入待等待集合 (OwnedSocket, 开始时间)
+      - 其他立即失败（如无 IPv6 出口）-> 丢弃该套接字继续下一个
 
-pub fn probe_round(targets: &[&str]) -> bool {
-    let addrs = collect_v6(targets);
-    if addrs.is_empty() {
-        return false;
-    }
+循环直到待等待集合为空：
+    按 elapsed / saturating_sub 计算整轮剩余预算与单目标剩余超时
+    整轮剩余为 0 -> return false；移除单目标超时套接字；若已空 -> return false
+    构造 writefds 与 errorfds，调 select（超时取两类剩余预算的最小值）：
+      - 返回 0（超时）或被 EINTR 中断 -> 回到循环顶部按实际时间重新计算
+      - 其他 select 错误 -> return false
+      - 任一就绪套接字 SO_ERROR == 0 -> return true
+      - 将已失败套接字移出待等待集合
 
-    let (tx, rx) = mpsc::channel::<bool>();
-    for addr in addrs {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let ok = TcpStream::connect_timeout(&addr, PER_TARGET_TIMEOUT).is_ok();
-            let _ = tx.send(ok);
-        });
-    }
-    drop(tx);
-
-    let deadline = Instant::now() + ROUND_BUDGET;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        match rx.recv_timeout(left) {
-            Ok(true) => return true,
-            Ok(false) => continue,
-            Err(_) => return false,
-        }
-    }
-}
-
-fn collect_v6(targets: &[&str]) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    for t in targets {
-        if let Ok(iter) = t.to_socket_addrs() {
-            for a in iter {
-                if a.is_ipv6() && !out.contains(&a) {
-                    out.push(a);
-                    if out.len() == MAX_ADDRS {
-                        return out;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
+return false
 ```
 
-**主循环 `main.rs`（骨架）：**
+- `OwnedSocket` 在函数任何出口自动 `closesocket`：提前成功返回时其余未完成连接立即中止，不残留后台线程或未关闭套接字。
+- `timeval` 秒字段限制在 `i32::MAX` 以内，微秒字段小于 `1_000_000`，非零微小剩余时间至少给 1 微秒以避免忙转；循环始终用实际 `Instant` 差值校验预算，因此向下取整不会导致提前判失败或无限忙循环。
+- Winsock 通过 `OnceLock` 在进程内初始化一次，生命周期覆盖整个进程运行期（退出时由操作系统统一回收），避免与仍在执行的工作线程争用清理。
 
-```rust
-#![windows_subsystem = "windows"]
+#### 4.8.4 消息泵 `pump` 与主循环 `main`
 
-mod icons;
-mod probe;
-mod state;
+`pump` 对外承担四项职责：
 
-use crossbeam_channel::{select, unbounded, RecvTimeoutError};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, TrayIconBuilder, TrayIconEvent};
-use state::Status;
+1. `create_wake_event() -> io::Result<OwnedHandle>`：创建自动复位、非手动复位的 Win32 事件，标准库 RAII 关闭句柄；`wake(&OwnedHandle)` 调用 `SetEvent`。
+2. `dispatch_pending() -> bool`：每批最多分发 64 条已排队窗口消息；遇到 `WM_QUIT`、`WM_CLOSE` 或 `wParam != 0` 的 `WM_ENDSESSION` 返回 `true`；其余非空 `hwnd` 消息交 `TranslateMessage` / `DispatchMessageW`。
+3. `wait(&OwnedHandle, Duration) -> io::Result<()>`：以 `QS_ALLINPUT | MWMO_INPUTAVAILABLE` 调用 `MsgWaitForMultipleObjectsEx`，`WAIT_FAILED` 返回 `Err(io::Error::last_os_error())`，事件触发、消息到达或超时均视为正常唤醒，由外层循环重新检查状态。
+4. `enable_per_monitor_v2` 与 `show_fatal_error`：分别声明 Per-Monitor V2 DPI 和用 `MessageBoxW` 显示致命错误。
 
-static BUSY: AtomicBool = AtomicBool::new(false);
+`run()` 启动顺序：
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let menu = Menu::new();
-    let recheck = MenuItem::new("立即检测", true, None);
-    let quit = MenuItem::new("退出", true, None);
-    menu.append_items(&[&recheck, &PredefinedMenuItem::separator(), &quit])?;
+1. 设置 DPI → `icons::load()?` → 创建菜单（两项加一条分隔线）与托盘（灰图标、`TIP_CHECKING`）。
+2. 创建唤醒事件（`Arc<OwnedHandle>`）与三组通道：UI 事件（无界 `UiEvent`）、检查命令（`bounded(1)` 单元消息）、探测结果（无界 `bool`）。
+3. 用 `thread::Builder::spawn`（错误用 `?` 传播）启动唯一工作线程：循环阻塞接收一个命令 → 调 `probe_round` → `probe_tx.send(ok)`（失败则退出）→ `SetEvent` 唤醒。`probe_tx` 仅由工作线程持有。
+4. 注册 `MenuEvent` 和 `TrayIconEvent` 回调：菜单只把「立即检测」「退出」映射为 `UiEvent::ManualCheck` / `UiEvent::Quit`，托盘只把左键抬起映射为 `UiEvent::ManualCheck`；投递成功才 `SetEvent`，其他事件忽略。
 
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_tooltip("IPv6 正在检测…")
-        .with_icon(icons::unknown())
-        .build()?;
+`start_check(manual)` 契约：
 
-    let (status_tx, status_rx) = unbounded();
-    let (check_tx, check_rx) = unbounded::<()>();
+- `checking == true`：立即返回，不改图标、不发命令。
+- `checking == false`：先 `check_tx.try_send(())`（失败返回 `Err`），再置 `checking = true`；`manual == true` 时立即显示灰图标与检测中文案，`manual == false`（自动检测）保持上一次图标。
 
-    thread::spawn(move || {
-        let mut machine = state::Machine::new();
-        loop {
-            BUSY.store(true, Ordering::Relaxed);
-            let ok = probe::probe_round(&[
-                "[2400:3200::1]:53",
-                "[2400:3200:baba::1]:53",
-                "[2402:f000:1:400::2]:443",
-            ]);
-            BUSY.store(false, Ordering::Relaxed);
+主循环流程：
 
-            let status = machine.on_result(ok);
-            let _ = status_tx.send(status);
-
-            match check_rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(()) | Err(RecvTimeoutError::Timeout) => continue,
-                Err(_) => break,
-            }
-        }
-    });
-
-    loop {
-        select! {
-            recv(status_rx) -> s => {
-                if let Ok(status) = s {
-                    let (icon, tip) = match status {
-                        Status::Ok => (icons::ok(), "IPv6 可上外网"),
-                        Status::Fail => (icons::fail(), "IPv6 不可上外网"),
-                        Status::Unknown => (icons::unknown(), "IPv6 正在检测…"),
-                    };
-                    let _ = tray.set_icon(Some(icon));
-                    let _ = tray.set_tooltip(Some(tip));
-                }
-            }
-            recv(MenuEvent::receiver()) -> e => {
-                if let Ok(e) = e {
-                    if e.id == *recheck.id() {
-                        request_check(&tray, &check_tx);
-                    } else if e.id == *quit.id() {
-                        break;
-                    }
-                }
-            }
-            recv(TrayIconEvent::receiver()) -> e => {
-                if let Ok(TrayIconEvent::Click { button: MouseButton::Left, .. }) = e {
-                    request_check(&tray, &check_tx);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn request_check(tray: &tray_icon::TrayIcon, tx: &crossbeam_channel::Sender<()>) {
-    if BUSY.load(Ordering::Relaxed) {
-        return;
-    }
-    let _ = tray.set_icon(Some(icons::unknown()));
-    let _ = tray.set_tooltip(Some("IPv6 正在检测…"));
-    let _ = tx.send(());
-}
+```text
+loop:
+    若 dispatch_pending() 返回 true -> break
+    排空 ui_rx：
+        Quit -> break
+        ManualCheck -> start_check(manual = true)
+    循环 try_recv probe_rx：
+        Ok(ok) 且 checking == true -> checking=false，machine.on_result(ok)，更新图标/tooltip，
+                                     next_auto_at = now.checked_add(30s)（失败回退为 now）
+        Empty -> 退出本内层循环
+        Disconnected -> return Err("检测线程异常退出")
+    若 checking == false 且 now >= next_auto_at -> start_check(manual = false)
+    wait(waker, timeout = checking ? 5s : next_auto_at - now)，若返回 Err -> 向上传播
+正常 break 后返回 Ok(()) -> 栈上 TrayIcon 先析构移除图标，进程正常结束
 ```
 
-> 以上代码是行为参考；具体 API 以 `Cargo.lock` 锁定的 crate 版本为准，保持第 2–3 节的行为不变即可。
+> 上述契约与代码中的常量保持一致；具体第三方 crate API 以 `Cargo.lock` 锁定版本为准。产品体验验收仍以第 2、3、6 节为准。
 
 ---
 
@@ -632,6 +550,8 @@ fn request_check(tray: &tray_icon::TrayIcon, tx: &crossbeam_channel::Sender<()>)
 | 磁盘写入 | 0 字节 |
 | 注册表写入 | 0 条 |
 
+> **实测基线说明（2026-12-26，Windows x64 release）**：当前稳态工作集 RSS 约 **15.56 MB**（改造前多线程/多线程路由版约 16.36 MB），高于上表 10 MB 的目标值；主要占用来自托盘、原生菜单、GDI 等系统 DLL 的共享页，并非连接线程或 PNG 重复解码造成。同环境实测 3 秒空闲 CPU 增量为 0 ms，可执行文件约 **0.49 MB**。10 MB 目标在下表中保留为未达成验收项；若将其设为硬门槛，需评估去除托盘/菜单 crate、直接封装原生 Win32 `Shell_NotifyIconW` + `TrackPopupMenu` 的取舍。
+
 ### 6.2 测试矩阵
 
 | 编号 | 场景 | 操作 | 期望 |
@@ -642,7 +562,7 @@ fn request_check(tray: &tray_icon::TrayIcon, tx: &crossbeam_channel::Sender<()>)
 | T4 | DNS 故障 | 设置无效 DNS | 不受影响，仍为绿（不解析域名） |
 | T5 | 防抖 | 单轮失败后恢复 | 保持绿，不闪红 |
 | T6 | 手动检测 | 左键 | 立即变灰，≤3s 出结果 |
-| T7 | 忙碌时点击 | 连续快速左键 | 第二次被忽略，不崩溃 |
+| T7 | 忙碌时点击 | 连续快速左键 | 第二次被忽略且不改变当前图标，不堆积线程，不崩溃 |
 | T8 | 菜单 | 右键 | 仅「立即检测」「退出」 |
 | T9 | 退出 | 菜单退出 | 进程结束，图标消失 |
 | T10 | 重复启动 | 运行两次 exe | 两个图标，互不影响 |
@@ -652,6 +572,8 @@ fn request_check(tray: &tray_icon::TrayIcon, tx: &crossbeam_channel::Sender<()>)
 | T14 | 深浅任务栏 | 切换 Windows 主题 | 图标均可见 |
 | T15 | 长稳 | 连续运行 24 小时 | 内存增长 <1MB，CPU 达标 |
 | T16 | 睡眠唤醒 | 睡眠 1 分钟后唤醒 | 30 秒内更新状态 |
+
+自动化单元测试（`cargo test --all-targets`）应覆盖：状态迁移表与计数饱和、零阈值边界、超时毫秒向上取整与最大值截断、`timeval` 极值、字面 IPv6 解析/去重/数量上限（含 `max_addrs=0` 和超过 `FD_SETSIZE`）、本地 IPv6 回环连接成功与关闭端口失败返回、超大预算 `Duration::MAX` 不溢出、损坏或非 RGBA8 图标拒绝解码、唤醒事件触发与复位，以及 `WM_QUIT` / `WM_CLOSE` 被消费并报告退出。GUI 与系统交互项仍按 T1–T16 在真实 Windows 桌面验收。
 
 ### 6.3 验收清单
 
