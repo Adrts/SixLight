@@ -305,7 +305,9 @@
 sixlight/
 ├── Cargo.toml
 ├── Cargo.lock
+├── build.rs             // 构建期通过 winresource 把 app-icon.ico 嵌入 exe 资源
 ├── assets/
+│   ├── app-icon.ico     // exe 应用图标（链节互连，多尺寸，不作托盘状态标）
 │   ├── icon-ok-32.png
 │   ├── icon-fail-32.png
 │   └── icon-unknown-32.png
@@ -533,6 +535,12 @@ loop:
 
 - 三种圆点颜色在浅色和深色任务栏上都能与背景区分。
 - 状态主要通过绿、红、灰颜色区分；对颜色不敏感或难以辨色时，可悬停通过 tooltip 获取文字说明。
+
+### 5.4 exe 应用图标（与托盘状态标分离）
+
+- 文件为 `assets/app-icon.ico`：09「链节互连」双色标（深墨 `#0F172A` + 信号蓝 `#2563EB`，透明底），含 16 / 20 / 24 / 32 / 40 / 48 / 64px（32 位 BGRA 帧）与 128 / 256px（PNG 帧）。
+- `build.rs` 通过 `[build-dependencies]` 中的 `winresource`（仅构建期依赖，不链接进程序）把图标与版本信息嵌入 `sixlight.exe`（图标组资源 ID 为 `1`；版本信息自动取自 `Cargo.toml` 包版本；GNU 工具链使用 `windres`，MSVC 工具链使用 Windows SDK `rc.exe`）；`build.rs` 显式声明 `cargo:rerun-if-changed=assets/app-icon.ico` 以保证图标替换后自动重嵌。运行时不读取外部文件、不产生任何文件。
+- 仅用于 Windows 资源管理器与 exe 文件图标；托盘运行时图标仍严格遵循 2.2 与 5.1–5.3 的纯色圆点规格，`assets/icon-*-32.png` 不变。
 
 ---
 

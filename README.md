@@ -18,13 +18,13 @@
 
 ## 构建
 
-需要 Rust stable（目标平台 Windows 10/11 x64）：
+需要 Rust stable（目标平台 Windows 10/11 x64）。构建脚本通过 Cargo 构建依赖 `winresource` 将 `assets/app-icon.ico` 嵌入 exe 应用图标：GNU 工具链使用 `windres`（需在 PATH 中，或用 `WINDRES` 环境变量指定路径），MSVC 工具链使用 Windows SDK 的 `rc.exe`：
 
 ```sh
 cargo build --release
 ```
 
-产物位于 `target/release/sixlight.exe`。
+产物位于 `target/release/sixlight.exe`（内嵌「链节互连」应用图标；托盘运行时的绿/红/灰圆点图标不变）。
 
 ## 许可证
 
