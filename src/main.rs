@@ -73,6 +73,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (check_tx, check_rx) = bounded::<()>(1);
     let (probe_tx, probe_rx) = unbounded::<bool>();
 
+    // 在窗口过程层截获 SendMessage 形式的关闭/会话结束消息及窗口销毁，防止窗口没了进程仍常驻。
+    // 必须在 tray 之后声明：Rust 逆序析构局部变量，确保先移除子类，再由 tray 正常清理图标并销毁窗口。
+    let tray_hwnd = pump::find_tray_window()?;
+    let quit_tx = ui_tx.clone();
+    let quit_waker = Arc::clone(&waker);
+    let _window_guard = pump::TrayWindowGuard::attach(tray_hwnd, move || {
+        let _ = quit_tx.send(UiEvent::Quit);
+        pump::wake(&quit_waker);
+    })?;
+
     // 唯一的检测线程按命令串行执行；发送端只由检测线程持有，断开即代表检测线程退出。
     let worker_waker = Arc::clone(&waker);
     let _worker = thread::Builder::new()

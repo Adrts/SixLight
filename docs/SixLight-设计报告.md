@@ -348,7 +348,7 @@ sixlight/
 - **事件回调**：通过 `TrayIconEvent::set_event_handler` 和 `MenuEvent::set_event_handler` 接收事件。回调在主线程执行，只把识别后的 `UiEvent` 放入 crossbeam 队列并 `SetEvent`；不在窗口过程内直接调用 `set_icon` / `set_tooltip`，避免重入。不依赖 `PostThreadMessageW` 携带业务数据，避免消息在菜单模态循环中被取走丢弃。
 - **唤醒与定时**：主线程用 `MsgWaitForMultipleObjectsEx` 同时等待自动复位 Win32 事件、窗口输入与超时。空闲超时取距 `next_auto_at` 的剩余时间；检测期间使用 5 秒有限看门狗超时，确保工作线程异常终止（未触发唤醒信号）时主线程也能在有限时间内发现结果通道断开。超时毫秒数向上取整并夹在 `0x7fff_ffff` 以内，避免与 `INFINITE`（`0xFFFFFFFF`）混淆或按有符号整数解释。
 - **异常退出**：结果通道 `probe_tx` 的发送端只由工作线程持有。主线程收到 `TryRecvError::Disconnected` 或命令发送失败时返回 `Err`，由 `main` 弹出原生错误对话框并退出进程，不留下无法操作的托盘图标。窗口句柄 `waker` 通过 `Arc<OwnedHandle>` 共享，保证后台持有期间句柄不会提前关闭。
-- **消息泵边界**：单批最多分发 64 条窗口消息，避免输入洪峰让内层排空循环无限执行；剩余消息由 `MWMO_INPUTAVAILABLE` 立即唤醒处理。显式把 `WM_QUIT`、`WM_CLOSE`（针对隐藏窗口）和 `wParam != 0` 的 `WM_ENDSESSION` 识别为退出请求，因为第三方隐藏托盘窗口在默认销毁流程中不会调用 `PostQuitMessage`。
+- **消息泵边界**：单批最多分发 64 条窗口消息，避免输入洪峰让内层排空循环无限执行；剩余消息由 `MWMO_INPUTAVAILABLE` 立即唤醒处理。`PeekMessageW` 只返回队列中的投递消息，跨线程/跨进程 `SendMessage` 会直接调用窗口过程而不进入 `PeekMessageW` 返回队列，因此退出保护分两层：① `dispatch_pending` 把 `WM_QUIT`、队列中的 `WM_CLOSE` 和 `wParam != 0` 的 `WM_ENDSESSION` 识别为退出；② 托盘隐藏窗口上挂接 RAII 窗口子类（`TrayWindowGuard`），在窗口过程层拦截 `WM_CLOSE`（不交给默认过程提前销毁窗口，转为退出请求）、`wParam != 0` 的 `WM_ENDSESSION` 和 `WM_DESTROY`，统一投递 `UiEvent::Quit`、唤醒事件并 `PostQuitMessage`；其中窗口仍存活的 `WM_CLOSE` 与 `WM_ENDSESSION` 会先调用 `EndMenu()` 结束可能开着的右键菜单模态循环再投递 `WM_QUIT`（`WM_DESTROY` 不额外向正在销毁的窗口派发菜单消息）。守卫在 `TrayIcon` 之后声明、先析构，移除子类后再由 `TrayIcon::drop` 在窗口仍有效时执行 `NIM_DELETE` 和销毁；若窗口已被外部销毁则跳过重复摘除，由子类上下文 RAII 释放资源。
 
 ### 4.5 常量（全部集中在一处，方便修改）
 
@@ -469,17 +469,18 @@ return false
 
 #### 4.8.4 消息泵 `pump` 与主循环 `main`
 
-`pump` 对外承担四项职责：
+`pump` 对外承担五项职责：
 
 1. `create_wake_event() -> io::Result<OwnedHandle>`：创建自动复位、非手动复位的 Win32 事件，标准库 RAII 关闭句柄；`wake(&OwnedHandle)` 调用 `SetEvent`。
-2. `dispatch_pending() -> bool`：每批最多分发 64 条已排队窗口消息；遇到 `WM_QUIT`、`WM_CLOSE` 或 `wParam != 0` 的 `WM_ENDSESSION` 返回 `true`；其余非空 `hwnd` 消息交 `TranslateMessage` / `DispatchMessageW`。
+2. `dispatch_pending() -> bool`：每批最多分发 64 条已排队窗口消息；遇到 `WM_QUIT`、队列中的 `WM_CLOSE` 或 `wParam != 0` 的 `WM_ENDSESSION` 返回 `true`；其余非空 `hwnd` 消息交 `TranslateMessage` / `DispatchMessageW`。
 3. `wait(&OwnedHandle, Duration) -> io::Result<()>`：以 `QS_ALLINPUT | MWMO_INPUTAVAILABLE` 调用 `MsgWaitForMultipleObjectsEx`，`WAIT_FAILED` 返回 `Err(io::Error::last_os_error())`，事件触发、消息到达或超时均视为正常唤醒，由外层循环重新检查状态。
-4. `enable_per_monitor_v2` 与 `show_fatal_error`：分别声明 Per-Monitor V2 DPI 和用 `MessageBoxW` 显示致命错误。
+4. `find_tray_window()` 与 `TrayWindowGuard`：按当前线程与 `tray-icon` 隐藏窗口类名定位托盘 `HWND`；`TrayWindowGuard` 用 `SetWindowSubclass`（独立于菜单子类 ID）在窗口过程层拦截 `WM_CLOSE`、`wParam != 0` 的 `WM_ENDSESSION` 与 `WM_DESTROY`，其他消息经 `DefSubclassProc` 交还原子类链和原窗口过程，不改写 `tray-icon` 自用的 `GWL_USERDATA`。子类上下文由守卫内 `Box` 持有，必须先移除子类再释放上下文。
+5. `enable_per_monitor_v2` 与 `show_fatal_error`：分别声明 Per-Monitor V2 DPI 和用 `MessageBoxW` 显示致命错误。
 
 `run()` 启动顺序：
 
 1. 设置 DPI → `icons::load()?` → 创建菜单（两项加一条分隔线）与托盘（灰图标、`TIP_CHECKING`）。
-2. 创建唤醒事件（`Arc<OwnedHandle>`）与三组通道：UI 事件（无界 `UiEvent`）、检查命令（`bounded(1)` 单元消息）、探测结果（无界 `bool`）。
+2. 创建唤醒事件（`Arc<OwnedHandle>`）与三组通道：UI 事件（无界 `UiEvent`）、检查命令（`bounded(1)` 单元消息）、探测结果（无界 `bool`）；随后立即定位托盘隐藏窗口并挂接 `TrayWindowGuard`（声明在 `tray` 之后，退出作用域时先移除子类再析构 `TrayIcon`），任一失败走启动错误弹框退出。
 3. 用 `thread::Builder::spawn`（错误用 `?` 传播）启动唯一工作线程：循环阻塞接收一个命令 → 调 `probe_round` → `probe_tx.send(ok)`（失败则退出）→ `SetEvent` 唤醒。`probe_tx` 仅由工作线程持有。
 4. 注册 `MenuEvent` 和 `TrayIconEvent` 回调：菜单只把「立即检测」「退出」映射为 `UiEvent::ManualCheck` / `UiEvent::Quit`，托盘只把左键抬起映射为 `UiEvent::ManualCheck`；投递成功才 `SetEvent`，其他事件忽略。
 
@@ -573,7 +574,7 @@ loop:
 | T15 | 长稳 | 连续运行 24 小时 | 内存增长 <1MB，CPU 达标 |
 | T16 | 睡眠唤醒 | 睡眠 1 分钟后唤醒 | 30 秒内更新状态 |
 
-自动化单元测试（`cargo test --all-targets`）应覆盖：状态迁移表与计数饱和、零阈值边界、超时毫秒向上取整与最大值截断、`timeval` 极值、字面 IPv6 解析/去重/数量上限（含 `max_addrs=0` 和超过 `FD_SETSIZE`）、本地 IPv6 回环连接成功与关闭端口失败返回、超大预算 `Duration::MAX` 不溢出、损坏或非 RGBA8 图标拒绝解码、唤醒事件触发与复位，以及 `WM_QUIT` / `WM_CLOSE` 被消费并报告退出。GUI 与系统交互项仍按 T1–T16 在真实 Windows 桌面验收。
+自动化单元测试（`cargo test --all-targets`）应覆盖：状态迁移表与计数饱和、零阈值边界、超时毫秒向上取整与最大值截断、`timeval` 极值、字面 IPv6 解析/去重/数量上限（含 `max_addrs=0` 和超过 `FD_SETSIZE`）、本地 IPv6 回环连接成功与关闭端口失败返回、超大预算 `Duration::MAX` 不溢出、损坏或非 RGBA8 图标拒绝解码、唤醒事件触发与复位，`WM_QUIT` 被消费并报告退出，以及在真实 `HWND` 上分别验证投递式（`PostMessage`）与跨线程发送式（`SendMessageTimeout`）的 `WM_CLOSE`、`wParam != 0` 与 `wParam == 0` 的 `WM_ENDSESSION`、真实 `DestroyWindow` 触发的 `WM_DESTROY`、守卫析构后子类已移除。GUI 与系统交互项仍按 T1–T16 在真实 Windows 桌面验收。
 
 ### 6.3 验收清单
 
